@@ -38,6 +38,7 @@ const GLEB_ASSETS = [
   { key: 'TWT', label: '🛡 TWT', coingecko: 'trust-wallet-token' },
   { key: 'DEP', label: '🏦 Депозит' },
   { key: 'BAL', label: '🔄 Баланс депозита' },
+  { key: 'DEPOUT', label: '🔒 Закрыть депозит' },
   { key: 'OTHER', label: '➕ Другая монета' }
 ];
 
@@ -107,7 +108,7 @@ async function appendRow({ amount, category, note, sheetType }) {
 }
 
 /* ---------- запись в таблицу «Глеб — взносы» ---------- */
-async function appendGlebRow({ rub, asset, price, units, note }) {
+async function appendGlebRow({ rub, asset, price, units, note, source }) {
   if (!GLEB_SCRIPT_URL || !GLEB_SCRIPT_SECRET) {
     throw new Error('GLEB_SCRIPT_URL / GLEB_SCRIPT_SECRET не заданы в переменных окружения');
   }
@@ -118,6 +119,7 @@ async function appendGlebRow({ rub, asset, price, units, note }) {
   if (price != null) url.searchParams.set('price', String(price));
   if (units != null) url.searchParams.set('units', String(units));
   url.searchParams.set('note', note || '');
+  if (source) url.searchParams.set('source', source);
   const res = await fetch(url.toString());
   const json = await res.json();
   if (!json.ok) throw new Error(json.error || 'apps script (Глеб) вернул ошибку');
@@ -146,9 +148,11 @@ const fmtNum = (v, d = 8) => Number(v).toLocaleString('ru-RU', { maximumFraction
 function glebSummary(s) {
   const a = GLEB_ASSETS.find(x => x.key === s.glebAsset);
   if (s.glebAsset === 'BAL') return `🔄 Фонд Глеба, баланс депозита: ${fmtNum(s.amount, 2)} ₽`;
+  if (s.glebAsset === 'DEPOUT') return `🔒 Фонд Глеба, закрытие депозита: вернулось ${fmtNum(s.amount, 2)} ₽ (с процентами; если часть сразу легла на новый депозит — включи её в сумму)`;
   let t = `📈 Фонд Глеба: ${fmtNum(s.amount, 2)} ₽ → ${a ? a.label : s.glebAsset}`;
   if (s.units != null) t += `\nКуплено: ${fmtNum(s.units)} ${s.glebAsset}`;
   if (s.price != null) t += ` по $${fmtNum(s.price, 4)}`;
+  if (s.source) t += `\n↪ из денег закрытого депозита (не новый взнос)`;
   if (s.note) t += `\nЗаметка: ${s.note}`;
   return t;
 }
@@ -341,8 +345,40 @@ bot.on('callback_query', async (query) => {
       return;
     }
     const asset = data.slice(7);
-    session.units = null; session.price = null; session.coingecko = null;
+    session.units = null; session.price = null; session.coingecko = null; session.source = null;
     bot.answerCallbackQuery(query.id);
+    if (asset === 'BAL' || asset === 'DEPOUT') {
+      session.glebAsset = asset;
+      session.step = 'confirm';
+      sessions.set(chatId, session);
+      await bot.editMessageText(glebSummary(session) + '\nЗаписать?', {
+        chat_id: chatId, message_id: query.message.message_id, reply_markup: confirmKeyboard()
+      });
+      return;
+    }
+    // откуда деньги: новые или из закрытого депозита (перекладка не считается новым взносом)
+    session.pendingAsset = asset;
+    session.step = 'gleb_src';
+    sessions.set(chatId, session);
+    await bot.editMessageText(`Фонд Глеба: ${fmtNum(session.amount, 2)} ₽ → ${asset === 'OTHER' ? 'другая монета' : asset}.\nОткуда деньги?`, {
+      chat_id: chatId, message_id: query.message.message_id,
+      reply_markup: { inline_keyboard: [[
+        { text: '💵 Новые деньги', callback_data: 'gsrc:new' },
+        { text: '↪ Из закрытого депозита', callback_data: 'gsrc:dep' }
+      ]] }
+    });
+    return;
+  }
+
+  if (data.startsWith('gsrc:')) {
+    const session = sessions.get(chatId);
+    if (!session || session.step !== 'gleb_src') {
+      bot.answerCallbackQuery(query.id, { text: 'Сессия устарела, нажмите /start' });
+      return;
+    }
+    bot.answerCallbackQuery(query.id);
+    session.source = data === 'gsrc:dep' ? 'депозит' : null;
+    const asset = session.pendingAsset;
     if (asset === 'OTHER') {
       session.step = 'gleb_ticker';
       sessions.set(chatId, session);
@@ -352,7 +388,7 @@ bot.on('callback_query', async (query) => {
       return;
     }
     session.glebAsset = asset;
-    if (asset === 'DEP' || asset === 'BAL') {
+    if (asset === 'DEP') {
       session.step = 'confirm';
       sessions.set(chatId, session);
       await bot.editMessageText(glebSummary(session) + '\nЗаписать?', {
@@ -377,7 +413,7 @@ bot.on('callback_query', async (query) => {
     }
     if (session.glebAsset) {
       try {
-        await appendGlebRow({ rub: session.amount, asset: session.glebAsset, price: session.price, units: session.units, note: session.note });
+        await appendGlebRow({ rub: session.amount, asset: session.glebAsset, price: session.price, units: session.units, note: session.note, source: session.source });
       } catch (e) {
         console.error(e);
         bot.answerCallbackQuery(query.id, { text: 'Ошибка записи в таблицу Глеба' });
@@ -386,7 +422,7 @@ bot.on('callback_query', async (query) => {
       }
       bot.answerCallbackQuery(query.id);
       // баланс депозита — не расход; взнос, начатый из Гроссбуха, там уже записан
-      if (session.glebAsset === 'BAL' || session.fromGrossbuh) {
+      if (session.glebAsset === 'BAL' || session.glebAsset === 'DEPOUT' || session.source || session.fromGrossbuh) {
         await bot.editMessageText('Записано ✓ («Глеб — взносы»)', { chat_id: chatId, message_id: query.message.message_id });
         startEntry(chatId);
         return;
