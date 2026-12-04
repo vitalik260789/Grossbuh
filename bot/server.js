@@ -148,7 +148,7 @@ const fmtNum = (v, d = 8) => Number(v).toLocaleString('ru-RU', { maximumFraction
 function glebSummary(s) {
   const a = GLEB_ASSETS.find(x => x.key === s.glebAsset);
   if (s.glebAsset === 'BAL') return `🔄 Фонд Глеба, баланс депозита: ${fmtNum(s.amount, 2)} ₽`;
-  if (s.glebAsset === 'DEPOUT') return `🔒 Фонд Глеба, закрытие депозита: вернулось ${fmtNum(s.amount, 2)} ₽ (с процентами; если часть сразу легла на новый депозит — включи её в сумму)`;
+  if (s.glebAsset === 'DEPOUT') return `🔒 Фонд Глеба, закрытие депозита: вернулось ${fmtNum(s.amount, 2)} ₽ (вместе с процентами)`;
   let t = `📈 Фонд Глеба: ${fmtNum(s.amount, 2)} ₽ → ${a ? a.label : s.glebAsset}`;
   if (s.units != null) t += `\nКуплено: ${fmtNum(s.units)} ${s.glebAsset}`;
   if (s.price != null) t += ` по $${fmtNum(s.price, 4)}`;
