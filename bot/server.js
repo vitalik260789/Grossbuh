@@ -125,12 +125,43 @@ async function appendGlebRow({ rub, asset, price, units, note, source }) {
   if (!json.ok) throw new Error(json.error || 'apps script (Глеб) вернул ошибку');
 }
 
-async function fetchUsdPrice(coingeckoId) {
+// Текущая цена монеты в $: CoinGecko → (запасной) Binance → ещё одна попытка CoinGecko.
+// Раньше при любой ошибке CoinGecko (лимиты бесплатного API) цена молча оставалась пустой.
+const BINANCE_PAIRS = { BTC: 'BTCUSDT', ETH: 'ETHUSDT', TON: 'TONUSDT', TWT: 'TWTUSDT' };
+
+async function fetchJson(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
-    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${coingeckoId}&vs_currencies=usd`);
-    const j = await r.json();
-    return j[coingeckoId] && j[coingeckoId].usd ? j[coingeckoId].usd : null;
+    const r = await fetch(url, { signal: ctrl.signal });
+    if (!r.ok) return null;
+    return await r.json();
   } catch (e) { return null; }
+  finally { clearTimeout(timer); }
+}
+
+async function priceFromCoingecko(coingeckoId) {
+  const j = await fetchJson(`https://api.coingecko.com/api/v3/simple/price?ids=${coingeckoId}&vs_currencies=usd`);
+  const v = j && j[coingeckoId] && j[coingeckoId].usd;
+  return v > 0 ? v : null;
+}
+
+async function priceFromBinance(ticker) {
+  const pair = BINANCE_PAIRS[ticker] || (ticker ? ticker + 'USDT' : null);
+  if (!pair) return null;
+  const j = await fetchJson(`https://data-api.binance.vision/api/v3/ticker/price?symbol=${pair}`);
+  const v = j && parseFloat(j.price);
+  return v > 0 ? v : null;
+}
+
+async function fetchUsdPrice(coingeckoId, ticker) {
+  let p = await priceFromCoingecko(coingeckoId);
+  if (p == null) p = await priceFromBinance(ticker);
+  if (p == null) {
+    await new Promise(r => setTimeout(r, 1500));
+    p = await priceFromCoingecko(coingeckoId);
+  }
+  return p;
 }
 
 // поиск монеты по тикеру в CoinGecko: берём совпадение символа с лучшим рейтингом
@@ -258,11 +289,14 @@ bot.on('message', async (msg) => {
     if (session.price == null) {
       const a = GLEB_ASSETS.find(x => x.key === session.glebAsset);
       const cgId = (a && a.coingecko) || session.coingecko;
-      if (cgId) session.price = await fetchUsdPrice(cgId);
+      session.price = await fetchUsdPrice(cgId, session.glebAsset);
     }
     session.step = 'confirm';
     sessions.set(chatId, session);
-    bot.sendMessage(chatId, glebSummary(session) + '\nЗаписать?', { reply_markup: confirmKeyboard() });
+    const noPrice = session.price == null
+      ? '\n⚠️ Не удалось получить цену в $ — запишется пустой. Лучше отправьте заново с ценой: 0.0013 85000'
+      : '';
+    bot.sendMessage(chatId, glebSummary(session) + noPrice + '\nЗаписать?', { reply_markup: confirmKeyboard() });
     return;
   }
 
